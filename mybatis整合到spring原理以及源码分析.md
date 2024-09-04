@@ -256,6 +256,114 @@ BUILD SUCCESSFUL in 2s
 #### 3. 手写 mybatis-spring 简易版
   通过以上demo我们已经完成了初步的整合验证，但实际情况下肯定不可能每写一个 mapper 就去写一个对应的 FactoryBean，我们需要的是每写一个 mapper，都能自动的注入到 Spring 容器中，那么要怎么做到呢，我们可以把上述需求拆分成几个小问题，一是要能获取到所有的mapper，而是把所有获取到的 mapper 都使用 FactoryBean 的方式注册到容器
   首先问题二我们可以将 **KeanFactoryBean** 进行一个通用的改造
+```
+package org.shitj.bean;
+
+import org.apache.ibatis.session.SqlSession;
+import org.apache.ibatis.session.SqlSessionFactory;
+import org.shitj.mapper.UserMapper;
+import org.springframework.beans.factory.FactoryBean;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+//@Component
+public class KeanFactoryBean<T> implements FactoryBean<T> {
+
+    private SqlSession sqlSession;
+
+    private Class<T> mapperInterface;
+
+    public KeanFactoryBean(Class<T> mapperInterface) {
+        this.mapperInterface = mapperInterface;
+    }
+
+    @Autowired
+    public void setSqlSession(SqlSessionFactory sqlSessionFactory) {
+        this.sqlSession = sqlSessionFactory.openSession();
+    }
+
+    @Override
+    public T getObject() throws Exception {
+        this.sqlSession.getConfiguration().addMapper(this.mapperInterface);
+        return this.sqlSession.getMapper(this.mapperInterface);
+    }
+
+    @Override
+    public Class<T> getObjectType() {
+        return this.mapperInterface;
+    }
+}
+```
+这么一来，只要在创建 KeanFactoryBean 对象的时候将 mapper 的类型从构造方法的参数传进去就可以适配任何 mapper 了
+接下来要解决问题一，要把 java 类扫描并注册到 Spring 容器中，其实 Spring 已经给我们提供了现成的扫描类了--------**ClassPathBeanDefinitionScanner**，但是这个 Scanner 对扫描的类是否能注册成为 BeanDefinition 是有判断标准的，我们来看一下
+```
+protected boolean isCandidateComponent(MetadataReader metadataReader) throws IOException {
+  for (TypeFilter tf : this.excludeFilters) {
+    if (tf.match(metadataReader, getMetadataReaderFactory())) {
+      return false;
+    }
+  }
+  // 符合includeFilters的会进行条件匹配，通过了才是Bean，也就是先看有没有@Component，再看是否符合@Conditional
+  for (TypeFilter tf : this.includeFilters) {
+    if (tf.match(metadataReader, getMetadataReaderFactory())) {
+      return isConditionMatch(metadataReader);
+    }
+  }
+  return false;
+}
+```
+所有在 excludeFilters 中（也就是 @ComponentScan 里配置在 excludeFilters 的类）都会被排除掉，不在 excludeFilters 里会进行下一个判断，includeFilters（也就是标注 @Component 注解）的类会被通过
+```
+protected boolean isCandidateComponent(AnnotatedBeanDefinition beanDefinition) {
+  AnnotationMetadata metadata = beanDefinition.getMetadata();
+  return (metadata.isIndependent() && (metadata.isConcrete() || (metadata.isAbstract() && metadata.hasAnnotatedMethods(Lookup.class.getName()))));
+}
+```
+内部类、不包含 Lookup 注解的抽象类等会被直接排除掉
+了解了判断规则，我们也就知道要如何去复写这个 **ClassPathBeanDefinitionScanner** 了
+```
+package org.shitj.config;
+
+import org.shitj.bean.KeanFactoryBean;
+import org.springframework.beans.factory.annotation.AnnotatedBeanDefinition;
+import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.beans.factory.config.BeanDefinitionHolder;
+import org.springframework.beans.factory.support.BeanDefinitionRegistry;
+import org.springframework.context.annotation.ClassPathBeanDefinitionScanner;
+import org.springframework.core.type.classreading.MetadataReader;
+
+import java.io.IOException;
+import java.util.Set;
+
+public class KeanClassPathBeanDefinitionScanner extends ClassPathBeanDefinitionScanner {
+
+	public KeanClassPathBeanDefinitionScanner(BeanDefinitionRegistry registry) {
+		super(registry);
+	}
+
+	@Override
+	protected boolean isCandidateComponent(MetadataReader metadataReader) throws IOException {
+		return metadataReader.getAnnotationMetadata().isInterface();
+	}
+
+	@Override
+	protected boolean isCandidateComponent(AnnotatedBeanDefinition beanDefinition) {
+		return beanDefinition.getMetadata().isInterface();
+	}
+
+	@Override
+	protected Set<BeanDefinitionHolder> doScan(String... basePackages) {
+		Set<BeanDefinitionHolder> beanDefinitionHolders = super.doScan(basePackages);
+		for(BeanDefinitionHolder beanDefinitionHolder : beanDefinitionHolders) {
+			BeanDefinition beanDefinition = beanDefinitionHolder.getBeanDefinition();
+			beanDefinition.getConstructorArgumentValues().addGenericArgumentValue(beanDefinition.getBeanClassName());
+			beanDefinition.setBeanClassName(KeanFactoryBean.class.getName());
+		}
+		return beanDefinitionHolders;
+	}
+}
+
+```
 
 
 
